@@ -1,0 +1,139 @@
+name: Publish desktop installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Desktop version tag
+        required: true
+        type: string
+      artifact_sha256:
+        description: SHA-256 of the signed GitHub Actions artifact ZIP
+        required: true
+        type: string
+      signing_public_key:
+        description: Hex Ed25519 public key of the desktop update channel
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-public-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      ROS_RELEASE_TAG: ${{ inputs.tag }}
+      ROS_ARTIFACT_SHA256: ${{ inputs.artifact_sha256 }}
+      ROS_UPDATE_PUBLIC_KEY: ${{ inputs.signing_public_key }}
+    steps:
+      - name: Fetch and verify signed desktop artifacts
+        env:
+          ROS_ARTIFACT_URL: ${{ secrets.ROS_DESKTOP_ARTIFACT_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ROS_RELEASE_TAG" =~ ^desktop-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$ROS_ARTIFACT_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$ROS_UPDATE_PUBLIC_KEY" =~ ^[a-fA-F0-9]{64}$ ]]
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlsplit
+
+          url = urlsplit(os.environ["ROS_ARTIFACT_URL"])
+          if url.scheme != "https" or not (url.hostname or "").endswith(".blob.core.windows.net") or url.username:
+              raise SystemExit("Expected a temporary GitHub Actions artifact URL")
+          PY
+          cd "$RUNNER_TEMP"
+          curl -q --fail --silent --show-error --proto '=https' --connect-timeout 20 \
+            --retry 3 --max-time 600 --output desktop-artifact.zip "$ROS_ARTIFACT_URL"
+          printf '%s  desktop-artifact.zip\n' "$ROS_ARTIFACT_SHA256" | sha256sum --check --strict
+          mkdir desktop-release
+          cd desktop-release
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          platform_updates = {
+              "repo-offline-sync-desktop-windows-x64-update.exe",
+              "repo-offline-sync-desktop-macos-universal-update.zip",
+          }
+          files = platform_updates | {
+              "repo-offline-sync-desktop-windows-x64-setup.exe",
+              "repo-offline-sync-desktop-macos-universal.dmg",
+              "desktop-update.json",
+          }
+          expected = files | {"SHA256SUMS"}
+          with ZipFile("../desktop-artifact.zip") as archive:
+              names = archive.namelist()
+              if len(names) != len(expected) or set(names) != expected:
+                  raise SystemExit("Unexpected files in the desktop release bundle")
+              archive.extractall()
+          checksums = Path("SHA256SUMS").read_text().splitlines()
+          if len(checksums) != len(files) or {line.split()[1] for line in checksums} != files:
+              raise SystemExit("Unexpected checksum entries")
+          signed = json.loads(Path("desktop-update.json").read_text())
+          payload = base64.b64decode(signed["payload"], validate=True)
+          signature = base64.b64decode(signed["signature"], validate=True)
+          manifest = json.loads(payload)
+          if ("desktop-v" + manifest["version"] != os.environ["ROS_RELEASE_TAG"]
+              or set(manifest["assets"]) != platform_updates):
+              raise SystemExit("Manifest does not match the release tag and platforms")
+          for name, metadata in manifest["assets"].items():
+              with open(name, "rb") as binary:
+                  digest = hashlib.file_digest(binary, "sha256").hexdigest()
+              if Path(name).stat().st_size != metadata["size"] or digest != metadata["sha256"]:
+                  raise SystemExit(f"Signed metadata does not match {name}")
+          key = bytes.fromhex(os.environ["ROS_UPDATE_PUBLIC_KEY"])
+          Path("../manifest-key.der").write_bytes(bytes.fromhex("302a300506032b6570032100") + key)
+          Path("../manifest.payload").write_bytes(payload)
+          Path("../manifest.sig").write_bytes(signature)
+          PY
+          sha256sum --check --strict SHA256SUMS
+          openssl pkeyutl -verify -pubin -keyform DER -inkey ../manifest-key.der \
+            -rawin -in ../manifest.payload -sigfile ../manifest.sig
+
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/desktop-release"
+          cat > ../desktop-notes.md <<'NOTES'
+          Repo Offline Sync 桌面版支持自动更新。
+
+          - Windows x64 下载 `repo-offline-sync-desktop-windows-x64-setup.exe`。
+          - macOS 下载 `repo-offline-sync-desktop-macos-universal.dmg`，支持 Apple Silicon 和 Intel。本版使用临时代码签名，未经过 Apple 公证。
+          - 旧版用户需手动安装支持自动更新的版本一次。之后客户端会在后台检查并校验新版本。
+          - `SHA256SUMS` 用于校验下载文件。
+          NOTES
+          gh release create "$ROS_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target main \
+            --title "Repo Offline Sync ${ROS_RELEASE_TAG#desktop-v}" --notes-file ../desktop-notes.md --draft \
+            repo-offline-sync-desktop-windows-x64-setup.exe \
+            repo-offline-sync-desktop-macos-universal.dmg \
+            repo-offline-sync-desktop-windows-x64-update.exe \
+            repo-offline-sync-desktop-macos-universal-update.zip \
+            desktop-update.json SHA256SUMS
+          gh release edit "$ROS_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+      - name: Verify anonymous downloads against the build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/desktop-release"
+          for file in repo-offline-sync-desktop-windows-x64-setup.exe repo-offline-sync-desktop-macos-universal.dmg; do
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$ROS_RELEASE_TAG/$file"
+            sha="$(sha256sum "$file" | cut -d ' ' -f 1)"
+            curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --connect-timeout 20 --max-time 600 "$url" | sha256sum --check <(printf '%s  -\n' "$sha")
+            echo "Anonymous download verified: $file ($(wc -c < "$file") bytes)"
+          done
